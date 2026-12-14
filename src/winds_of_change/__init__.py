@@ -11,6 +11,7 @@ Typical use::
     archive = woc.OpenMeteoSource(place)
     history = woc.convert(archive.load_hourly(date(2025, 1, 1), date.today()), units)
     daily = woc.daily_weather(history)  # pressure_change_24h, dew_point_change_6h, ...
+    swings = woc.daily_weather(history, measure="max")  # largest move within each window
 
     recent = woc.convert(woc.OpenMeteoForecastSource(place).load_recent(), units)
     now = pd.Timestamp.now(tz=recent.index.tz)
@@ -37,6 +38,8 @@ from .analysis import (
 from .factors import DEW_POINT, FACTORS, PRESSURE, TEMPERATURE, Factor, Units, convert, factor
 from .features import (
     DEFAULT_WINDOWS,
+    MEASURES,
+    Measure,
     Outlook,
     change_column,
     daily_weather,
@@ -68,6 +71,7 @@ __all__ = [
     "DEFAULT_WINDOWS",
     "DEW_POINT",
     "FACTORS",
+    "MEASURES",
     "OPEN_METEO_MODEL",
     "PRESSURE",
     "TEMPERATURE",
@@ -76,6 +80,7 @@ __all__ = [
     "Factor",
     "Location",
     "LocationError",
+    "Measure",
     "OpenMeteoForecastSource",
     "OpenMeteoSource",
     "Outlook",

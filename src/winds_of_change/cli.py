@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from datetime import date
 
 from .factors import Units, convert
-from .features import DEFAULT_WINDOWS, daily_weather
+from .features import DEFAULT_WINDOWS, MEASURES, daily_weather
 from .location import Location, LocationError
 from .sources import OpenMeteoSource, SyntheticWeatherSource, WeatherError, WeatherSource
 
@@ -47,6 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     feat.add_argument(
         "--windows", type=_windows, default=DEFAULT_WINDOWS, help="hours, e.g. 3,6,24"
     )
+    feat.add_argument(
+        "--measure",
+        choices=MEASURES,
+        default="net",
+        help="net: x(t) - x(t - w); max: largest move from any hour in the window",
+    )
     feat.add_argument("-o", "--output", required=True, help="CSV path ('-' for stdout)")
     return parser
 
@@ -69,7 +75,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (LocationError, WeatherError) as exc:
         print(f"woc: {exc}", file=sys.stderr)
         return 2
-    daily = daily_weather(hourly, args.windows)
+    daily = daily_weather(hourly, args.windows, measure=args.measure)
     daily = daily.loc[str(args.start) : str(args.end)]
     target = sys.stdout if args.output == "-" else args.output
     daily.to_csv(target, float_format="%.2f")

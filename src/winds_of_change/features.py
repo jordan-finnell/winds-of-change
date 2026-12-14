@@ -7,6 +7,11 @@ The headline numbers are always *changes* over a window of ``w`` hours, never ab
   every afternoon. ``decycle`` subtracts each hour-of-day's typical deviation from the daily
   mean (over the surrounding ~30 days) and keeps the level. Changes over 24 h or 48 h compare
   the same clock time, so de-cycling barely affects them.
+- **Net or max.** ``measure="net"`` (the default) is the plain difference x(t) - x(t - w).
+  ``measure="max"`` is the largest move between x(t) and *any* hour in [t - w, t), sign kept:
+  how far the factor now is from the furthest point it reached in the window. They agree on
+  a one-way trend, but a drop that recovers within the window nets to ~0 while its max move
+  is the full drop. The max move is never smaller in size than the net change.
 - **One number per day.** For a window ``w`` the day's value is the *peak* signed ``w``-hour
   change ending within that day: the largest move in either direction, sign kept. The same
   definition is used for every window, so switching windows never changes what the number
@@ -28,6 +33,8 @@ import pandas as pd
 
 DEFAULT_WINDOWS: tuple[int, ...] = (3, 6, 12, 24, 48)
 DATE_INDEX = "date"
+Measure = Literal["net", "max"]
+MEASURES: tuple[str, ...] = ("net", "max")
 
 
 def change_column(key: str, hours: int) -> str:
@@ -62,13 +69,54 @@ def decycle(series: pd.Series, window_days: int = 30) -> pd.Series:
     return out
 
 
-def window_changes(series: pd.Series, hours: int, *, decycled: bool = True) -> pd.Series:
-    """x(t) - x(t - hours) on an hourly, tz-aware series (absolute time, so DST-safe)."""
+def _check_measure(measure: str) -> None:
+    if measure not in MEASURES:
+        raise ValueError(f"measure must be one of {MEASURES}")
+
+
+def _signed_larger(rise: pd.Series, drop: pd.Series) -> pd.Series:
+    """Elementwise, whichever of a rise (>= 0) and a drop (<= 0) is larger; ties go to the
+    drop. NaN where either is NaN."""
+    out = rise.where(rise > -drop, drop)
+    return out.where(rise.notna() & drop.notna())
+
+
+def window_changes(
+    series: pd.Series, hours: int, *, decycled: bool = True, measure: Measure = "net"
+) -> pd.Series:
+    """The ``hours``-hour change ending at each hour of an hourly, tz-aware series (absolute
+    time, so DST-safe).
+
+    ``measure="net"``: x(t) - x(t - hours). ``measure="max"``: the largest x(t) - x(s) in
+    size over hours s in [t - hours, t), sign kept. Either is NaN unless x(t) and
+    x(t - hours) are both present, so both measures cover the same hours.
+    """
     if hours < 1:
         raise ValueError("hours must be >= 1")
+    _check_measure(measure)
     x = decycle(series) if decycled else series
-    earlier = x.shift(freq=pd.Timedelta(hours=hours)).reindex(x.index)
-    return x - earlier
+    step = pd.Timedelta(hours=hours)
+    earlier = x.shift(freq=step).reindex(x.index)
+    net = x - earlier
+    if measure == "net":
+        return net
+    roll = x.rolling(step, closed="both")
+    out = _signed_larger(x - roll.min(), x - roll.max())
+    return out.where(net.notna())
+
+
+def _changes_ahead(x: pd.Series, hours: int, measure: Measure) -> pd.Series:
+    """The change from each hour t to the next ``hours`` (no de-cycling here): x(t + hours)
+    - x(t), or the largest x(s) - x(t) in size over s in (t, t + hours]."""
+    step = pd.Timedelta(hours=hours)
+    later = x.shift(freq=-step).reindex(x.index)
+    net = later - x
+    if measure == "net":
+        return net
+    roll = x.rolling(step, closed="both")
+    top = roll.max().shift(freq=-step).reindex(x.index)
+    bottom = roll.min().shift(freq=-step).reindex(x.index)
+    return _signed_larger(top - x, bottom - x).where(net.notna())
 
 
 def daily_weather(
@@ -78,15 +126,18 @@ def daily_weather(
     min_hours: int = 18,
     summary: Literal["peak", "mean"] = "peak",
     decycled: bool = True,
+    measure: Measure = "net",
 ) -> pd.DataFrame:
     """One row per local calendar day (naive ``date`` index, every day in range).
 
     Columns: ``<key>`` (daily mean, context only) and ``change_column(key, w)`` for each
-    window. A value is NaN when the day has fewer than ``min_hours`` usable hours.
+    window, using ``measure`` (see ``window_changes``). A value is NaN when the day has
+    fewer than ``min_hours`` usable hours.
     """
     windows = tuple(windows)
     if summary not in ("peak", "mean"):
         raise ValueError("summary must be 'peak' or 'mean'")
+    _check_measure(measure)
     if hourly.empty:
         cols = [c for k in hourly.columns for c in (k, *(change_column(k, w) for w in windows))]
         return pd.DataFrame(columns=cols, index=pd.DatetimeIndex([], name=DATE_INDEX))
@@ -98,7 +149,7 @@ def daily_weather(
         groups = s.groupby(dates)
         out[key] = groups.mean().where(groups.count() >= min_hours)
         for w in windows:
-            ch = window_changes(s, w, decycled=decycled)
+            ch = window_changes(s, w, decycled=decycled, measure=measure)
             out[change_column(key, w)] = _summarise(ch, dates, min_hours, summary)
 
     frame = pd.DataFrame(out)
@@ -149,13 +200,17 @@ def outlook(
     hours: int = 24,
     *,
     history: pd.DataFrame | None = None,
+    measure: Measure = "net",
 ) -> Outlook:
     """Change over the last and the next ``hours``, from a series reaching past ``now``.
 
     Both changes are measured within ``hourly`` (e.g. a forecast series), never across two
     sources. Percentiles rank them against ``history`` (e.g. a long archive series) when
-    given, otherwise against ``hourly`` itself.
+    given, otherwise against ``hourly`` itself. With ``measure="max"``, ``next`` is the
+    largest move from now to any hour up to ``now + hours``, and it is ranked against the
+    same forward-looking moves in the history (with ``"net"`` the two directions coincide).
     """
+    _check_measure(measure)
     s = decycle(hourly[key].dropna())
     nan = math.nan
     if s.empty:
@@ -165,23 +220,30 @@ def outlook(
     now = (now.tz_convert(tz) if now.tzinfo else now.tz_localize(tz)).floor("h")
     step = pd.Timedelta(hours=hours)
 
-    def at(t: pd.Timestamp) -> float:
-        return float(s.get(t, nan))
+    def at(changes: pd.Series) -> float:
+        return float(changes.get(now, nan))
 
-    last = at(now) - at(now - step)
-    upcoming = at(now + step) - at(now)
+    last = at(window_changes(s, hours, decycled=False, measure=measure))
+    upcoming = at(_changes_ahead(s, hours, measure))
     use_history = history is not None and key in history
     past = decycle(history[key].dropna()) if use_history else s
     if past.index.tz is not None and str(past.index.tz) != str(tz):
         past = past.tz_convert(tz)
-    history_changes = window_changes(past, hours, decycled=False).loc[:now].dropna().abs()
+    back = window_changes(past, hours, decycled=False, measure=measure)
+    back_sizes = back.loc[:now].dropna().abs()
+    if measure == "net":
+        ahead_sizes = back_sizes  # x(t + h) - x(t) is the change ending at t + h
+    else:  # a move must be over by now to count as history
+        ahead_sizes = _changes_ahead(past, hours, measure).loc[: now - step].dropna().abs()
 
-    def pct(value: float) -> float:
-        if math.isnan(value) or history_changes.empty:
+    def pct(value: float, sizes: pd.Series) -> float:
+        if math.isnan(value) or sizes.empty:
             return nan
-        return float((history_changes < abs(value)).mean())
+        return float((sizes < abs(value)).mean())
 
-    return Outlook(key, hours, now, last, upcoming, pct(last), pct(upcoming))
+    return Outlook(
+        key, hours, now, last, upcoming, pct(last, back_sizes), pct(upcoming, ahead_sizes)
+    )
 
 
 def outlooks(
@@ -191,5 +253,10 @@ def outlooks(
     hours: int = 24,
     *,
     history: pd.DataFrame | None = None,
+    measure: Measure = "net",
 ) -> list[Outlook]:
-    return [outlook(hourly, k, now, hours, history=history) for k in keys if k in hourly]
+    return [
+        outlook(hourly, k, now, hours, history=history, measure=measure)
+        for k in keys
+        if k in hourly
+    ]

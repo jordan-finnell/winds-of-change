@@ -59,6 +59,7 @@ From the shell, `woc features --lat 51.5 --lon 0.0 --start 2025-01-01 --end 2025
 | Temperature | 2 m air temperature | Commonly reported trigger. |
 
 - **`<factor>_change_<w>h`** is the *peak* signed `w`-hour change ending within the day: the biggest move in either direction, with its sign. The definition is the same for every window.
+- **Net or max (`measure=`).** A `w`-hour change ending at hour *t* is, by default, the net change x(t) − x(t − w). With `measure="max"` it is the largest move between x(t) and *any* hour in the previous `w`, sign kept: how far the factor now sits from the furthest point it reached. The two agree on a steady trend, but a drop that recovers within the window nets to about zero while its max move is the whole drop. The max move is never smaller than the net change, so compare percentiles rather than raw sizes across the two. `outlook` and the `woc --measure` flag take the same option.
 - **De-cycling.** Each hour's typical deviation from the daily mean, over the surrounding 30 days, is removed first. Otherwise a 6-hour window would show a "drop" every afternoon (pressure tide, daytime warming). 24-hour and 48-hour changes compare the same clock time, so de-cycling barely affects them.
 - **Days** are local calendar days, and daylight-saving days of 23 or 25 hours are handled.
 - **Resolution.** Model data is smooth: good for 3 hours and longer, but it misses sub-3-hour jumps such as thunderstorm pressure spikes.

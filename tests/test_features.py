@@ -135,3 +135,68 @@ def test_outlook_ranks_against_a_separate_history():
     assert ranked.next == pytest.approx(12, abs=0.05)  # change measured within `recent`
     assert ranked.next_percentile == pytest.approx(1.0)  # larger than every calm change
     assert own.next_percentile < 0.5  # vs. its own (all similar) changes
+
+
+def test_max_measure_sees_a_drop_that_recovers_within_the_window():
+    values = np.full(6 * 24, 1000.0)
+    values[50:56] = np.linspace(1000, 992, 6)  # 8 hPa fall over ~6 h
+    values[56:68] = np.linspace(992, 1000, 12)  # fully back 12 h later
+    s = hourly(values)["pressure"]
+    t = s.index[70]  # 24 h back reaches before the fall
+    net = window_changes(s, 24, decycled=False)
+    big = window_changes(s, 24, decycled=False, measure="max")
+    assert net[t] == pytest.approx(0)
+    assert big[t] == pytest.approx(8)  # now 8 hPa above the low of the last 24 h
+    assert big[s.index[55]] == pytest.approx(-8)  # at the low: 8 below the earlier level
+
+
+def test_max_measure_is_never_smaller_and_agrees_on_a_one_way_trend():
+    rng = np.random.default_rng(1)
+    s = hourly(1000 + np.cumsum(rng.normal(0, 0.4, 20 * 24)))["pressure"]
+    net = window_changes(s, 12)
+    big = window_changes(s, 12, measure="max")
+    assert net.isna().equals(big.isna())  # same coverage
+    both = net.notna()
+    assert (big[both].abs() >= net[both].abs() - 1e-9).all()
+    assert (big[both].abs() > net[both].abs() + 0.1).any()
+    trend = hourly(1000 - 0.5 * np.arange(5 * 24))["pressure"]
+    pd.testing.assert_series_equal(
+        window_changes(trend, 24, decycled=False, measure="max"),
+        window_changes(trend, 24, decycled=False),
+    )
+
+
+def test_max_measure_in_daily_weather_and_validation():
+    values = np.full(6 * 24, 1000.0)
+    values[3 * 24 + 4 : 3 * 24 + 10] = np.linspace(1000, 994, 6)
+    values[3 * 24 + 10 : 3 * 24 + 16] = np.linspace(994, 998, 6)  # partly back
+    values[3 * 24 + 16 :] = 998
+    frame = hourly(values)
+    net = daily_weather(frame, windows=(6, 24), decycled=False)
+    big = daily_weather(frame, windows=(6, 24), decycled=False, measure="max")
+    assert big.loc[pd.Timestamp("2025-01-04"), "pressure_change_24h"] == pytest.approx(-6)
+    for w in (6, 24):
+        col = change_column("pressure", w)
+        both = net[col].notna()
+        assert (big.loc[both, col].abs() >= net.loc[both, col].abs() - 1e-9).all()
+    with pytest.raises(ValueError):
+        window_changes(frame["pressure"], 24, measure="range")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        daily_weather(frame, measure="range")  # type: ignore[arg-type]
+
+
+def test_outlook_max_measure_looks_both_ways():
+    values = np.full(10 * 24, 1000.0)
+    now_i = 6 * 24
+    values[now_i - 12 : now_i - 6] = np.linspace(1000, 995, 6)  # fell, then came back
+    values[now_i - 6 : now_i] = np.linspace(995, 1000, 6)
+    values[now_i + 4 : now_i + 10] = np.linspace(1000, 1007, 6)  # rises, then falls back
+    values[now_i + 10 : now_i + 16] = np.linspace(1007, 1000, 6)
+    frame = hourly(values)
+    now = frame.index[now_i]
+    net = outlook(frame, "pressure", now, hours=24)
+    big = outlook(frame, "pressure", now, hours=24, measure="max")
+    assert net.last == pytest.approx(0, abs=0.3) and net.next == pytest.approx(0, abs=0.3)
+    # De-cycling a lone dip smears it a little, hence the loose tolerance.
+    assert big.last == pytest.approx(5, abs=1) and big.next == pytest.approx(7, abs=1)
+    assert big.next_percentile == pytest.approx(1.0)  # history before now is flat
